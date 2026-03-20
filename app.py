@@ -1,5 +1,5 @@
 """
-app.py  Streamlit entry point for the Data Analysis Report Generator.
+app.py – Streamlit entry point for the Data Analysis Report Generator.
 
 Run:
     streamlit run app.py
@@ -14,78 +14,18 @@ from dotenv import load_dotenv
 load_dotenv()   # reads .env from the project root into os.environ
 
 from models.schemas import AnalysisResult
-from services.stats_service import analyze
+from services.stats_service import analyze, make_scatter_with_trendline, make_time_series, make_grouped_bar, make_pairplot
 from services.ai_service import generate_ai_summary
 from services.pdf_service import generate_pdf
 
 
-# ── Helper functions ───────────────────────────────────────────────────────────────
 def _rf(value: float | None, decimals: int = 4) -> float | None:
     """Round a float that may be None — returns None if value is None."""
     return round(float(value), decimals) if value is not None else None
 
-def _review_column_types(df: pd.DataFrame,
-                          detected: tuple[list, list, list]) -> dict[str, str]:
-    """
-    Render a column-type review table with dropdowns.
-    Returns {col_name: chosen_type} for all columns.
-    """
-    numeric_cols, categorical_cols, datetime_cols = detected
-    type_map: dict[str, str] = {}
-    for col in numeric_cols:
-        type_map[col] = "numeric"
-    for col in categorical_cols:
-        type_map[col] = "categorical"
-    for col in datetime_cols:
-        type_map[col] = "datetime"
-
-    TYPE_OPTIONS = ["numeric", "categorical", "datetime"]
-
-    st.markdown('<p class="section-label">🔍 Review Column Types</p>',
-                unsafe_allow_html=True)
-    st.caption("Check that each column has been assigned the correct type. "
-               "Change any that look wrong, then click Analyse.")
-
-    # Header row
-    h1, h2, h3, h4, h5 = st.columns([3, 2, 2, 2, 1])
-    h1.markdown("**Column**")
-    h2.markdown("**Sample Values**")
-    h3.markdown("**Detected Type**")
-    h4.markdown("**Override (if wrong)**")
-    h5.markdown("**Include**")
-
-    overrides: dict[str, str] = {}
-    for col in df.columns:
-        detected_type = type_map.get(col, "categorical")
-        sample = ", ".join(str(v) for v in df[col].dropna().head(3).tolist())
-        if len(sample) > 40:
-            sample = sample[:40] + "…"
-
-        c1, c2, c3, c4 ,c5= st.columns([3, 2, 2, 2, 1])
-        c1.markdown(f"`{col}`")
-        c2.markdown(f"<small>{sample}</small>", unsafe_allow_html=True)
-        c3.markdown(f"`{detected_type}`")
-        chosen = c4.selectbox(
-            label="",
-            options=TYPE_OPTIONS,
-            index=TYPE_OPTIONS.index(detected_type),
-            key=f"coltype_{col}",
-            label_visibility="collapsed",
-        )
-        included = c5.checkbox(
-            label="",
-            value=True,
-            key=f"include_{col}",
-            label_visibility="collapsed",
-        )
-        overrides[col] = {"type":chosen,"include":included}
-
-    return overrides
-
-
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="Data Analysis Generator with AI",
+    page_title="DataLens — AI Analysis",
     page_icon="📊",
     layout="wide",
 )
@@ -129,13 +69,16 @@ st.markdown("""
 
 
 # ── Header ────────────────────────────────────────────────────────────────────
-st.title("📊 Data Analysis Generator with AI")
-st.caption("Upload a dataset → Get statistical analysis &  AI insights → Download PDF report.")
+st.title("📊 DataLens")
+st.caption("Upload a dataset → get statistical analysis, AI insights, and a downloadable PDF report.")
 st.divider()
 
 
 # ── Session state defaults ────────────────────────────────────────────────────
-for key in ("result", "df", "pdf_bytes", "viz_charts","overrides"):
+for key in ("result", "df", "pdf_bytes", "viz_charts", "col_types_confirmed", "confirmed_df"):
+    if key not in st.session_state:
+        st.session_state[key] = None
+for key in ("col_overrides",):
     if key not in st.session_state:
         st.session_state[key] = None
 
@@ -159,28 +102,100 @@ if uploaded_file:
         st.stop()
 
     st.success(f"✅ **{uploaded_file.name}** loaded — {df.shape[0]:,} rows × {df.shape[1]} columns")
-    
-    # ── Step 2: Review column types ───────────────────────────────────────────
-    from services.stats_service import _detect_col_types
-    detected = _detect_col_types(df)
-    overrides = _review_column_types(df, detected)
 
-    # ── Step 3: Run analysis ──────────────────────────────────────────────────
-    if st.button("🔍 Analyse Dataset", type="primary", width='stretch'):
+    # ── Step 2: Column type review ────────────────────────────────────────────
+    st.divider()
+    st.markdown('<p class="section-label">Step 2 — Review & confirm column types</p>',
+                unsafe_allow_html=True)
+    st.caption(
+        "DataLens has auto-detected a type for each column. "
+        "Use the dropdowns to correct any that look wrong, then click Confirm."
+    )
+
+    TYPE_OPTIONS = ["numeric", "categorical", "datetime", "ignore"]
+    TYPE_ICONS   = {"numeric": "🔢", "categorical": "🔤", "datetime": "📅", "ignore": "🚫"}
+
+    # Auto-detect types for the current file (used to pre-fill dropdowns)
+    def _auto_detect(col: pd.Series) -> str:
+        if pd.api.types.is_numeric_dtype(col):
+            return "numeric"
+        if pd.api.types.is_datetime64_any_dtype(col):
+            return "datetime"
+        try:
+            pd.to_datetime(col)
+            return "datetime"
+        except Exception:
+            return "categorical"
+
+    # Build the review table — 4 columns per row for compactness
+    overrides: dict[str, str] = {}
+    cols_list = list(df.columns)
+    N_COLS = 4
+    for row_start in range(0, len(cols_list), N_COLS):
+        row_cols = cols_list[row_start : row_start + N_COLS]
+        grid = st.columns(N_COLS)
+        for idx, col_name in enumerate(row_cols):
+            auto = _auto_detect(df[col_name])
+            sample_vals = df[col_name].dropna().head(3).tolist()
+            sample_str  = ", ".join(str(v) for v in sample_vals)
+            with grid[idx]:
+                st.markdown(f"**{col_name}**")
+                st.caption(f"Sample: {sample_str[:40]}")
+                chosen = st.selectbox(
+                    label=col_name,
+                    options=TYPE_OPTIONS,
+                    index=TYPE_OPTIONS.index(auto),
+                    format_func=lambda t: f"{TYPE_ICONS[t]} {t}",
+                    key=f"coltype_{col_name}",
+                    label_visibility="collapsed",
+                )
+                overrides[col_name] = chosen
+
+    st.session_state.col_overrides = overrides
+
+    # Confirm button
+    if st.button("✅ Confirm Column Types & Analyse", type="primary", width='stretch'):
+
+        # Apply overrides — cast columns based on confirmed types
+        df_confirmed = df.copy()
+        for col_name, col_type in overrides.items():
+            if col_type == "ignore":
+                df_confirmed.drop(columns=[col_name], inplace=True)
+            elif col_type == "numeric":
+                df_confirmed[col_name] = pd.to_numeric(df_confirmed[col_name], errors="coerce")
+            elif col_type == "datetime":
+                df_confirmed[col_name] = pd.to_datetime(df_confirmed[col_name], errors="coerce")
+            elif col_type == "categorical":
+                df_confirmed[col_name] = df_confirmed[col_name].astype(str)
+
+        st.session_state.col_types_confirmed = overrides
+        st.session_state.confirmed_df        = df_confirmed
+
+    # ── Step 3: Run analysis (only after confirmation) ────────────────────────
+    if st.session_state.col_types_confirmed and st.session_state.confirmed_df is not None:
+        df_confirmed = st.session_state.confirmed_df
+
+        # Show confirmed types summary
+        confirmed_types = st.session_state.col_types_confirmed
+        numeric_confirmed  = [c for c, t in confirmed_types.items() if t == "numeric"]
+        cat_confirmed      = [c for c, t in confirmed_types.items() if t == "categorical"]
+        datetime_confirmed = [c for c, t in confirmed_types.items() if t == "datetime"]
+        ignored_confirmed  = [c for c, t in confirmed_types.items() if t == "ignore"]
+
+        with st.expander("✅ Confirmed column types", expanded=False):
+            cc1, cc2, cc3, cc4 = st.columns(4)
+            cc1.metric("🔢 Numeric",     len(numeric_confirmed))
+            cc2.metric("🔤 Categorical", len(cat_confirmed))
+            cc3.metric("📅 Datetime",    len(datetime_confirmed))
+            cc4.metric("🚫 Ignored",     len(ignored_confirmed))
+            if ignored_confirmed:
+                st.caption(f"Ignored columns (excluded from analysis): {', '.join(ignored_confirmed)}")
+
+        st.divider()
+
         with st.spinner("Running statistical analysis…"):
-            # Apply any column type overrides the user made
-            numeric_cols     = [c for c, v in overrides.items() if v["include"] and v["type"] == "numeric"]
-            categorical_cols = [c for c, v in overrides.items() if v["include"] and v["type"] == "categorical"]
-            datetime_cols    = [c for c, v in overrides.items() if v["include"] and v["type"] == "datetime"]
-
-            # Slice df to only included columns so no excluded column
-            # can leak into any chart or stat computation
-            included_cols = numeric_cols + categorical_cols + datetime_cols
-            df_filtered = df[included_cols].copy()
-
             overview, col_stats, correlation_pairs, viz_charts = analyze(
-                df_filtered, uploaded_file.name,
-                col_type_override=(numeric_cols, categorical_cols, datetime_cols),
+                df_confirmed, uploaded_file.name
             )
 
         api_key  = os.getenv("APIM_SUBSCRIPTION_KEY_LLM", "")
@@ -206,11 +221,10 @@ if uploaded_file:
         )
 
         with st.spinner("Generating PDF report…"):
-            pdf_bytes = generate_pdf(result, df_filtered, viz_charts=viz_charts)
+            pdf_bytes = generate_pdf(result, df_confirmed, viz_charts=viz_charts)
 
-        # Persist to session state so results survive reruns
         st.session_state.result     = result
-        st.session_state.df         = df_filtered
+        st.session_state.df         = df_confirmed
         st.session_state.pdf_bytes  = pdf_bytes
         st.session_state.viz_charts = viz_charts
 
@@ -361,7 +375,118 @@ if result:
             for i, (col_name, buf) in enumerate(cat_pie.items()):
                 buf.seek(0)
                 cols[i % 2].image(buf, width=340, caption=col_name)
-    
+
+
+    # — Multi-Variable Analysis ────────────────────────────────────────────────
+    st.divider()
+    st.markdown('<p class="section-label">🔬 Multi-Variable Analysis</p>',
+                unsafe_allow_html=True)
+    st.caption("Explore relationships between variables interactively.")
+
+    _numeric  = [c.name for c in result.column_stats if c.dtype == "numeric"]
+    _catcols  = [c.name for c in result.column_stats if c.dtype == "categorical"]
+    _datecols = [c.name for c in result.column_stats if c.dtype == "datetime"]
+    _df       = st.session_state.df
+
+    # ── Tab layout ────────────────────────────────────────────────────────────
+    mv_tabs = st.tabs([
+        "📍 Scatter + Trend",
+        "🔢 Scatter Matrix",
+        "📅 Time Series",
+        "📊 Grouped Bar",
+    ])
+
+    # ── Tab 1: Scatter + Trend Line ───────────────────────────────────────────
+    with mv_tabs[0]:
+        if len(_numeric) < 2:
+            st.info("Need at least 2 numeric columns for scatter plots.")
+        else:
+            sc1, sc2, sc3 = st.columns(3)
+            x_col   = sc1.selectbox("X axis",          options=_numeric, key="sc_x")
+            y_col   = sc2.selectbox("Y axis",          options=_numeric,
+                                     index=min(1, len(_numeric)-1), key="sc_y")
+            grp_options = ["None"] + _catcols
+            grp_col = sc3.selectbox("Colour by (optional)", options=grp_options,
+                                     key="sc_grp")
+            color_col = None if grp_col == "None" else grp_col
+
+            if x_col != y_col:
+                buf = make_scatter_with_trendline(_df, x_col, y_col, color_col)
+                buf.seek(0)
+                st.image(buf, width=600)
+            else:
+                st.warning("Please select different columns for X and Y.")
+
+    # ── Tab 2: Scatter Matrix (Pairplot) ──────────────────────────────────────
+    with mv_tabs[1]:
+        if len(_numeric) < 2:
+            st.info("Need at least 2 numeric columns for a scatter matrix.")
+        else:
+            default_sel = _numeric[:min(5, len(_numeric))]
+            selected_num = st.multiselect(
+                "Select numeric columns (2–6 recommended)",
+                options=_numeric,
+                default=default_sel,
+                key="pairplot_cols",
+            )
+            if len(selected_num) < 2:
+                st.warning("Select at least 2 columns.")
+            else:
+                with st.spinner("Rendering scatter matrix…"):
+                    buf = make_pairplot(_df, selected_num, max_cols=6)
+                if buf:
+                    buf.seek(0)
+                    n = len(selected_num)
+                    st.image(buf, width=min(700, n * 130))
+                else:
+                    st.info("Not enough data to render scatter matrix.")
+
+    # ── Tab 3: Time Series ────────────────────────────────────────────────────
+    with mv_tabs[2]:
+        if not _datecols:
+            st.info("No datetime column detected in the dataset.")
+        elif not _numeric:
+            st.info("No numeric columns available to plot over time.")
+        else:
+            ts1, ts2 = st.columns(2)
+            date_col = ts1.selectbox("Date / time column",
+                                      options=_datecols, key="ts_date")
+            val_cols = ts2.multiselect("Values to plot (up to 4)",
+                                        options=_numeric,
+                                        default=_numeric[:min(2, len(_numeric))],
+                                        key="ts_vals")
+            if not val_cols:
+                st.warning("Select at least one numeric column to plot.")
+            else:
+                with st.spinner("Rendering time series…"):
+                    buf = make_time_series(_df, date_col, val_cols, max_series=4)
+                if buf:
+                    buf.seek(0)
+                    st.image(buf, width=680)
+                else:
+                    st.info("Could not render time series — check the date column has valid dates.")
+
+    # ── Tab 4: Grouped Bar ────────────────────────────────────────────────────
+    with mv_tabs[3]:
+        if not _catcols:
+            st.info("No categorical columns detected in the dataset.")
+        elif not _numeric:
+            st.info("No numeric columns available.")
+        else:
+            gb1, gb2, gb3 = st.columns(3)
+            gb_num  = gb1.selectbox("Numeric column",   options=_numeric,  key="gb_num")
+            gb_grp  = gb2.selectbox("Group by",         options=_catcols,  key="gb_grp")
+            gb_agg  = gb3.selectbox("Aggregation",
+                                     options=["mean", "median", "sum", "count"],
+                                     key="gb_agg")
+            with st.spinner("Rendering grouped bar…"):
+                buf = make_grouped_bar(_df, gb_num, gb_grp, agg=gb_agg)
+            if buf:
+                buf.seek(0)
+                st.image(buf, width=520)
+            else:
+                st.info("Not enough data to render grouped bar chart.")
+
     # — PDF download —
     st.divider()
     filename = ov.filename.rsplit(".", 1)[0] + "_report.pdf"

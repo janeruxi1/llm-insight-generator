@@ -1,5 +1,5 @@
 """
-stats_service.py  Statistical analysis using pandas + scipy.
+stats_service.py – Statistical analysis using pandas + scipy.
 Returns computed stats AND chart buffers for use in both the web app and PDF.
 """
 import io
@@ -28,19 +28,41 @@ def _r(value: object, decimals: int = 4) -> float:
 
 
 # ── Column type detection ─────────────────────────────────────────────────────
-def _detect_col_types(df: pd.DataFrame) -> tuple[list, list, list]:
-    numeric_cols, categorical_cols, datetime_cols = [], [], []
+# Type label constants
+TYPE_NUMERIC     = "Numeric"
+TYPE_CATEGORICAL = "Categorical"
+TYPE_DATETIME    = "Datetime"
+TYPE_SKIP        = "Skip"
+ALL_TYPES        = [TYPE_NUMERIC, TYPE_CATEGORICAL, TYPE_DATETIME, TYPE_SKIP]
+
+
+def detect_column_types(df: pd.DataFrame) -> dict[str, str]:
+    """
+    Auto-detect column types. Returns {col_name: type_label}.
+    Type labels are one of: Numeric, Categorical, Datetime, Skip.
+    This dict can be shown to the user for review/override before analysis.
+    """
+    col_types: dict[str, str] = {}
     for col in df.columns:
         if pd.api.types.is_numeric_dtype(df[col]):
-            numeric_cols.append(col)
+            col_types[col] = TYPE_NUMERIC
         elif pd.api.types.is_datetime64_any_dtype(df[col]):
-            datetime_cols.append(col)
+            col_types[col] = TYPE_DATETIME
         else:
             try:
                 pd.to_datetime(df[col])
-                datetime_cols.append(col)
+                col_types[col] = TYPE_DATETIME
             except Exception:
-                categorical_cols.append(col)
+                col_types[col] = TYPE_CATEGORICAL
+    return col_types
+
+
+def _detect_col_types(df: pd.DataFrame) -> tuple[list, list, list]:
+    """Internal helper — splits detect_column_types() result into three lists."""
+    col_types = detect_column_types(df)
+    numeric_cols     = [c for c, t in col_types.items() if t == TYPE_NUMERIC]
+    categorical_cols = [c for c, t in col_types.items() if t == TYPE_CATEGORICAL]
+    datetime_cols    = [c for c, t in col_types.items() if t == TYPE_DATETIME]
     return numeric_cols, categorical_cols, datetime_cols
 
 
@@ -207,15 +229,34 @@ def make_categorical_pie_charts(df: pd.DataFrame, categorical_cols: list[str],
 
 # ── Main analysis entry point ─────────────────────────────────────────────────
 
-def analyze(df: pd.DataFrame, filename: str,
-            col_type_override: tuple[list, list, list] | None = None) -> tuple[
-            DatasetOverview,
-            list[ColumnStats],
-            list[dict],
-            dict,   # viz_charts: named chart buffers for web app + PDF
-        ]:
-    if col_type_override is not None:
-        numeric_cols, categorical_cols, datetime_cols = col_type_override
+def analyze(
+    df: pd.DataFrame,
+    filename: str,
+    col_type_overrides: dict[str, str] | None = None,
+) -> tuple[
+    DatasetOverview,
+    list[ColumnStats],
+    list[dict],
+    dict,   # viz_charts: named chart buffers for web app + PDF
+]:
+    """
+    col_type_overrides: optional {col_name: type_label} dict from the user review step.
+    Columns marked TYPE_SKIP are excluded from analysis entirely.
+    If None, types are auto-detected.
+    """
+    if col_type_overrides:
+        # Apply user overrides — skip columns marked Skip
+        numeric_cols     = [c for c, t in col_type_overrides.items() if t == TYPE_NUMERIC]
+        categorical_cols = [c for c, t in col_type_overrides.items() if t == TYPE_CATEGORICAL]
+        datetime_cols    = [c for c, t in col_type_overrides.items() if t == TYPE_DATETIME]
+        # Cast any numeric-overridden cols that are still object dtype
+        for col in numeric_cols:
+            if not pd.api.types.is_numeric_dtype(df[col]):
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+        # Cast any datetime-overridden cols
+        for col in datetime_cols:
+            if not pd.api.types.is_datetime64_any_dtype(df[col]):
+                df[col] = pd.to_datetime(df[col], errors="coerce")
     else:
         numeric_cols, categorical_cols, datetime_cols = _detect_col_types(df)
 
@@ -294,6 +335,258 @@ def analyze(df: pd.DataFrame, filename: str,
         "corr_heatmap":   make_correlation_heatmap(df, numeric_cols),
         "cat_bar":        make_categorical_bar_charts(df, categorical_cols),
         "cat_pie":        make_categorical_pie_charts(df, categorical_cols),
+        # Multi-variable charts (auto-selected for PDF)
+        "multivar":       make_auto_multivar_charts(
+                              df, numeric_cols, categorical_cols,
+                              datetime_cols, correlation_pairs,
+                          ),
     }
 
     return overview, col_stats, correlation_pairs, viz_charts
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MULTI-VARIABLE CHART FUNCTIONS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def make_scatter_with_trendline(
+    df: pd.DataFrame,
+    x_col: str,
+    y_col: str,
+    color_col: str | None = None,
+) -> io.BytesIO:
+    """
+    Scatter plot of x_col vs y_col with OLS regression line.
+    Optionally colour points by a categorical column.
+    Returns a BytesIO PNG buffer.
+    """
+    data = df[[x_col, y_col] + ([color_col] if color_col else [])].dropna()
+    fig, ax = plt.subplots(figsize=(5.0, 3.4))
+
+    if color_col and color_col in data.columns:
+        groups = data[color_col].astype(str).unique()
+        for i, grp in enumerate(groups[:8]):
+            mask = data[color_col].astype(str) == grp
+            ax.scatter(data.loc[mask, x_col], data.loc[mask, y_col],
+                       color=_COLORS[i % len(_COLORS)], alpha=0.55,
+                       s=18, label=str(grp), zorder=3)
+        ax.legend(fontsize=6.5, title=color_col, title_fontsize=7,
+                  loc="upper left", framealpha=0.7)
+    else:
+        ax.scatter(data[x_col], data[y_col], color=_BLUE,
+                   alpha=0.45, s=18, zorder=3)
+
+    # OLS trend line
+    if len(data) >= 3:
+        m, b, r, p, _ = scipy_stats.linregress(data[x_col], data[y_col])
+        x_line = np.linspace(float(data[x_col].min()), float(data[x_col].max()), 200)
+        ax.plot(x_line, m * x_line + b, color=_ACCENT, linewidth=1.8,
+                label=f"Trend  r={r:.2f}  p={p:.3f}")
+        ax.legend(fontsize=6.5, loc="upper left", framealpha=0.7)
+
+    ax.set_xlabel(x_col, fontsize=8)
+    ax.set_ylabel(y_col, fontsize=8)
+    ax.set_title(f"{y_col}  vs  {x_col}", fontsize=9, fontweight="bold", pad=5)
+    ax.tick_params(labelsize=7)
+    fig.tight_layout(pad=0.8)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def make_pairplot(df: pd.DataFrame, numeric_cols: list[str],
+                  max_cols: int = 5) -> io.BytesIO | None:
+    """
+    Scatter plot matrix for the top N numeric columns (by variance).
+    Diagonal shows KDE. Returns a BytesIO PNG buffer.
+    """
+    cols = numeric_cols[:max_cols]
+    if len(cols) < 2:
+        return None
+    # Pick highest-variance columns if more than max_cols
+    if len(numeric_cols) > max_cols:
+        variances = df[numeric_cols].var().nlargest(max_cols)
+        cols = variances.index.tolist()
+
+    sub = df[cols].dropna()
+    n = len(cols)
+    fig, axes = plt.subplots(n, n, figsize=(n * 1.8, n * 1.8))
+
+    for i, col_y in enumerate(cols):
+        for j, col_x in enumerate(cols):
+            ax = axes[i][j]
+            if i == j:
+                # Diagonal — KDE
+                s = sub[col_x]
+                ax.hist(s, bins=20, color=_BLUE, alpha=0.5, density=True)
+                kde_x = np.linspace(float(s.min()), float(s.max()), 200)
+                kde = scipy_stats.gaussian_kde(s)
+                ax.plot(kde_x, kde(kde_x), color=_ACCENT, linewidth=1.2)
+            else:
+                ax.scatter(sub[col_x], sub[col_y], alpha=0.3,
+                           s=6, color=_BLUE, rasterized=True)
+                # Mini trend line
+                if len(sub) >= 3:
+                    try:
+                        m, b, _, _, _ = scipy_stats.linregress(sub[col_x], sub[col_y])
+                        xl = np.linspace(float(sub[col_x].min()),
+                                         float(sub[col_x].max()), 100)
+                        ax.plot(xl, m * xl + b, color=_ACCENT,
+                                linewidth=0.9, alpha=0.8)
+                    except Exception:
+                        pass
+            # Labels only on edges
+            if i == n - 1:
+                ax.set_xlabel(col_x, fontsize=6)
+            else:
+                ax.set_xlabel("")
+                ax.set_xticklabels([])
+            if j == 0:
+                ax.set_ylabel(col_y, fontsize=6)
+            else:
+                ax.set_ylabel("")
+                ax.set_yticklabels([])
+            ax.tick_params(labelsize=5)
+
+    fig.suptitle("Scatter Plot Matrix", fontsize=10, fontweight="bold", y=1.01)
+    fig.tight_layout(pad=0.4)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def make_time_series(
+    df: pd.DataFrame,
+    datetime_col: str,
+    value_cols: list[str],
+    max_series: int = 4,
+) -> io.BytesIO | None:
+    """
+    Line chart of one or more numeric columns over a datetime column.
+    Returns a BytesIO PNG buffer, or None if data is empty.
+    """
+    cols_to_plot = value_cols[:max_series]
+    if not cols_to_plot:
+        return None
+
+    data = df[[datetime_col] + cols_to_plot].copy()
+    data[datetime_col] = pd.to_datetime(data[datetime_col], errors="coerce")
+    data = data.dropna(subset=[datetime_col]).sort_values(datetime_col)
+    if data.empty:
+        return None
+
+    fig, ax = plt.subplots(figsize=(6.0, 3.2))
+    for i, col in enumerate(cols_to_plot):
+        series = data[[datetime_col, col]].dropna()
+        ax.plot(series[datetime_col], series[col],
+                color=_COLORS[i % len(_COLORS)], linewidth=1.4,
+                label=col, alpha=0.85)
+
+    ax.set_xlabel(datetime_col, fontsize=8)
+    ax.set_ylabel("Value", fontsize=8)
+    ax.set_title("Time Series Trend", fontsize=9, fontweight="bold", pad=5)
+    ax.tick_params(labelsize=7)
+    ax.legend(fontsize=7, loc="upper left", framealpha=0.7)
+    fig.autofmt_xdate(rotation=30)
+    fig.tight_layout(pad=0.8)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def make_grouped_bar(
+    df: pd.DataFrame,
+    numeric_col: str,
+    group_col: str,
+    top_n: int = 10,
+    agg: str = "mean",
+) -> io.BytesIO | None:
+    """
+    Horizontal bar chart of aggregated numeric_col grouped by group_col.
+    agg can be 'mean', 'median', 'sum', 'count'.
+    Returns a BytesIO PNG buffer.
+    """
+    agg_fn = {"mean": "mean", "median": "median",
+               "sum": "sum", "count": "count"}.get(agg, "mean")
+    grouped = (
+        df.groupby(group_col)[numeric_col]
+        .agg(agg_fn)
+        .dropna()
+        .sort_values(ascending=False)
+        .head(top_n)
+    )
+    if grouped.empty:
+        return None
+
+    fig, ax = plt.subplots(figsize=(4.5, max(1.8, len(grouped) * 0.32)))
+    bars = ax.barh(grouped.index[::-1].astype(str), grouped.values[::-1],
+                   color=_BLUE, height=0.6, edgecolor="white")
+    for bar in bars:
+        w = bar.get_width()
+        ax.text(w + abs(grouped.values.max()) * 0.01,
+                bar.get_y() + bar.get_height() / 2,
+                f"{w:,.2f}", va="center", fontsize=6.5, color="#333")
+    ax.set_title(f"{agg.capitalize()} of {numeric_col}  by  {group_col}",
+                 fontsize=9, fontweight="bold", pad=4)
+    ax.set_xlabel(f"{agg.capitalize()} {numeric_col}", fontsize=7)
+    ax.tick_params(labelsize=7)
+    fig.tight_layout(pad=0.8)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def make_auto_multivar_charts(
+    df: pd.DataFrame,
+    numeric_cols: list[str],
+    categorical_cols: list[str],
+    datetime_cols: list[str],
+    correlation_pairs: list[dict],
+    max_scatter: int = 4,
+) -> dict:
+    """
+    Auto-generate the most informative multi-variable charts for the PDF.
+    Returns a dict of named buffers.
+    """
+    charts: dict = {}
+
+    # Pairplot
+    pairplot_buf = make_pairplot(df, numeric_cols)
+    if pairplot_buf:
+        charts["pairplot"] = pairplot_buf
+
+    # Top correlated scatter plots (highest |r| pairs)
+    scatter_bufs: dict[str, io.BytesIO] = {}
+    for pair in correlation_pairs[:max_scatter]:
+        key = f"{pair['col_a']} vs {pair['col_b']}"
+        scatter_bufs[key] = make_scatter_with_trendline(
+            df, pair["col_a"], pair["col_b"]
+        )
+    if scatter_bufs:
+        charts["scatter_plots"] = scatter_bufs
+
+    # Time series — first datetime col × top 3 numeric cols by variance
+    if datetime_cols and numeric_cols:
+        top_numeric = (
+            df[numeric_cols].var()
+            .nlargest(3).index.tolist()
+        )
+        ts_buf = make_time_series(df, datetime_cols[0], top_numeric)
+        if ts_buf:
+            charts["time_series"] = ts_buf
+
+    # Grouped bar — top correlation pair broken down by first categorical col
+    if categorical_cols and numeric_cols:
+        gb_buf = make_grouped_bar(df, numeric_cols[0], categorical_cols[0])
+        if gb_buf:
+            charts["grouped_bar"] = gb_buf
+
+    return charts

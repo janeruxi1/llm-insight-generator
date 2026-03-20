@@ -1,5 +1,5 @@
 """
-pdf_service.py Generates a polished multi-page PDF report using ReportLab.
+pdf_service.py – Generates a polished multi-page PDF report using ReportLab.
 New sections appended at the end: distribution+KDE, box plots,
 correlation heatmap, categorical bar charts, categorical pie charts.
 """
@@ -296,6 +296,80 @@ def generate_pdf(result: AnalysisResult, df: pd.DataFrame,
             story.append(Spacer(1, 0.1 * inch))
             bufs = list(cat_pie.values())
             story.extend(_two_col_grid(bufs, 3.2 * inch, 2.6 * inch, W))
+
+
+        # ── Multi-Variable Analysis ───────────────────────────────────────────
+        multivar = viz_charts.get("multivar", {})
+        if multivar:
+
+            # Pairplot
+            pairplot_buf = multivar.get("pairplot")
+            if pairplot_buf:
+                story.append(PageBreak())
+                story.append(Paragraph("Scatter Plot Matrix (Pairplot)", styles["h1"]))
+                story.append(HRFlowable(width=W, thickness=0.6, color=LIGHT_BLUE, spaceAfter=4))
+                story.append(Paragraph(
+                    "Each cell shows the scatter plot between two numeric columns. "
+                    "The diagonal shows the distribution (KDE) of each column. "
+                    "Orange trend lines indicate direction of relationship.",
+                    styles["body"],
+                ))
+                story.append(Spacer(1, 0.1 * inch))
+                story.append(Image(pairplot_buf, width=6.4 * inch, height=6.4 * inch))
+
+            # Top correlated scatter plots
+            scatter_plots = multivar.get("scatter_plots", {})
+            if scatter_plots:
+                story.append(PageBreak())
+                story.append(Paragraph("Scatter Plots with Trend Lines", styles["h1"]))
+                story.append(HRFlowable(width=W, thickness=0.6, color=LIGHT_BLUE, spaceAfter=4))
+                story.append(Paragraph(
+                    "Scatter plots for the most strongly correlated numeric pairs. "
+                    "The orange trend line is fitted using OLS regression. "
+                    "r = Pearson correlation, p = significance.",
+                    styles["body"],
+                ))
+                story.append(Spacer(1, 0.1 * inch))
+                bufs = list(scatter_plots.values())
+                labels = list(scatter_plots.keys())
+                images = [Image(b, width=3.2 * inch, height=2.2 * inch) for b in bufs]
+                for i in range(0, len(images), 2):
+                    row = images[i:i+2]
+                    while len(row) < 2:
+                        row.append(Spacer(3.2 * inch, 2.2 * inch))
+                    t = Table([row], colWidths=[W / 2] * 2)
+                    t.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
+                    story.append(t)
+                    story.append(Spacer(1, 0.1 * inch))
+
+            # Time series
+            ts_buf = multivar.get("time_series")
+            if ts_buf:
+                story.append(PageBreak())
+                story.append(Paragraph("Time Series Trend", styles["h1"]))
+                story.append(HRFlowable(width=W, thickness=0.6, color=LIGHT_BLUE, spaceAfter=4))
+                story.append(Paragraph(
+                    "Numeric columns plotted over time using the detected datetime column. "
+                    "Shows trends, seasonality, and changes over the time period in the dataset.",
+                    styles["body"],
+                ))
+                story.append(Spacer(1, 0.1 * inch))
+                story.append(Image(ts_buf, width=6.4 * inch, height=3.4 * inch))
+
+            # Grouped bar
+            gb_buf = multivar.get("grouped_bar")
+            if gb_buf:
+                story.append(PageBreak())
+                story.append(Paragraph("Grouped Bar Chart", styles["h1"]))
+                story.append(HRFlowable(width=W, thickness=0.6, color=LIGHT_BLUE, spaceAfter=4))
+                story.append(Paragraph(
+                    "Average of the highest-variance numeric column broken down by "
+                    "the first categorical column. Useful for spotting differences "
+                    "across categories.",
+                    styles["body"],
+                ))
+                story.append(Spacer(1, 0.1 * inch))
+                story.append(Image(gb_buf, width=5.5 * inch, height=3.0 * inch))
 
     # ── Footer ────────────────────────────────────────────────────────────────
     story.append(Spacer(1, 0.4 * inch))
