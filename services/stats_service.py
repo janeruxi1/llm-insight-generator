@@ -543,6 +543,215 @@ def make_grouped_bar(
     buf.seek(0)
     return buf
 
+def make_faceted_bar(
+    df: pd.DataFrame,
+    numeric_col: str,
+    group_col: str,
+    facet_col: str | None = None,
+    top_n: int = 10,
+    agg: str = "mean",
+) -> io.BytesIO | None:
+    """
+    If facet_col is None: single grouped bar chart (same as before).
+    If facet_col is set: one subplot per unique value of facet_col,
+    each showing group_col on X axis and aggregated numeric_col on Y.
+    Colours are consistent across facets.
+    """
+    agg_fn = {"mean": "mean", "median": "median",
+               "sum": "sum", "count": "count"}.get(agg, "mean")
+
+    if facet_col is None:
+        # ── Single chart (original behaviour) ────────────────────────────────
+        grouped = (
+            df.groupby(group_col)[numeric_col]
+            .agg(agg_fn).dropna()
+            .sort_values(ascending=False)
+            .head(top_n)
+        )
+        if grouped.empty:
+            return None
+        fig, ax = plt.subplots(figsize=(5.0, max(2.0, len(grouped) * 0.38)))
+        x = range(len(grouped))
+        bars = ax.bar(list(grouped.index.astype(str)), grouped.values,
+                      color=_BLUE, edgecolor="white", width=0.6)
+        for bar in bars:
+            h = bar.get_height()
+            ax.text(bar.get_x() + bar.get_width() / 2, h + grouped.values.max() * 0.01,
+                    f"{h:,.1f}", ha="center", va="bottom", fontsize=6.5)
+        ax.set_title(f"{agg.capitalize()} of {numeric_col} by {group_col}",
+                     fontsize=9, fontweight="bold", pad=5)
+        ax.set_xlabel(group_col, fontsize=8)
+        ax.set_ylabel(f"{agg.capitalize()} {numeric_col}", fontsize=8)
+        ax.tick_params(axis="x", labelsize=7, rotation=30)
+        ax.tick_params(axis="y", labelsize=7)
+        fig.tight_layout(pad=0.8)
+
+    else:
+        # ── Faceted chart — one subplot per facet value ───────────────────────
+        facet_vals = df[facet_col].dropna().unique()
+        # Limit to top_n most frequent facet values to avoid huge grids
+        top_facets = (
+            df[facet_col].value_counts()
+            .head(top_n).index.tolist()
+        )
+        facet_vals = [v for v in facet_vals if v in top_facets]
+        if not facet_vals:
+            return None
+
+        # Consistent colour map across facets
+        all_groups = df[group_col].dropna().unique()
+        color_map  = {g: _COLORS[i % len(_COLORS)]
+                      for i, g in enumerate(all_groups)}
+
+        n_facets = len(facet_vals)
+        n_cols   = min(2, n_facets)
+        n_rows   = (n_facets + n_cols - 1) // n_cols
+        fig, axes = plt.subplots(
+            n_rows, n_cols,
+            figsize=(n_cols * 4.2, n_rows * 3.0),
+            squeeze=False,
+        )
+
+        for idx, fval in enumerate(facet_vals):
+            ax  = axes[idx // n_cols][idx % n_cols]
+            sub = df[df[facet_col] == fval]
+            grouped = (
+                sub.groupby(group_col)[numeric_col]
+                .agg(agg_fn).dropna()
+                .sort_values(ascending=False)
+                .head(top_n)
+            )
+            if grouped.empty:
+                ax.axis("off")
+                continue
+
+            bar_colors = [color_map.get(g, _BLUE)
+                          for g in grouped.index.astype(str)]
+            bars = ax.bar(grouped.index.astype(str), grouped.values,
+                          color=bar_colors, edgecolor="white", width=0.6)
+            for bar in bars:
+                h = bar.get_height()
+                if grouped.values.max() > 0:
+                    ax.text(bar.get_x() + bar.get_width() / 2,
+                            h + grouped.values.max() * 0.02,
+                            f"{h:,.1f}", ha="center", va="bottom", fontsize=6)
+            ax.set_title(f"{facet_col} = {fval}", fontsize=8,
+                         fontweight="bold", pad=3)
+            ax.set_xlabel(group_col, fontsize=7)
+            ax.set_ylabel(f"{agg.capitalize()} {numeric_col}", fontsize=7)
+            ax.tick_params(axis="x", labelsize=6, rotation=30)
+            ax.tick_params(axis="y", labelsize=6)
+
+        # Hide any unused subplots
+        for idx in range(n_facets, n_rows * n_cols):
+            axes[idx // n_cols][idx % n_cols].axis("off")
+
+        # Shared legend
+        from matplotlib.patches import Patch
+        legend_handles = [
+            Patch(facecolor=color_map[g], label=str(g))
+            for g in list(all_groups)[:8]
+        ]
+        fig.legend(handles=legend_handles, title=group_col,
+                   loc="lower center", ncol=min(4, len(legend_handles)),
+                   fontsize=7, title_fontsize=8,
+                   bbox_to_anchor=(0.5, -0.02), frameon=False)
+
+        fig.suptitle(
+            f"{agg.capitalize()} of {numeric_col}  |  "
+            f"X: {group_col}  |  Facet: {facet_col}",
+            fontsize=9, fontweight="bold", y=1.01,
+        )
+        fig.tight_layout(pad=0.8)
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+def make_grouped_bar_side_by_side(
+    df: pd.DataFrame,
+    numeric_col: str,
+    x_col: str,
+    group_col: str,
+    top_n_x: int = 20,
+    agg: str = "sum",
+) -> io.BytesIO | None:
+    """
+    Grouped bar chart with multiple bars side by side per X category.
+    x_col:     column shown on X axis (e.g. COUNTY_STATE)
+    group_col: column used to split bars within each X group (e.g. Year)
+    numeric_col: the value being aggregated (e.g. Risk Count)
+    """
+    agg_fn = {"mean": "mean", "median": "median",
+               "sum": "sum", "count": "count"}.get(agg, "sum")
+
+    # Limit X axis to top N by total value
+    top_x = (
+        df.groupby(x_col)[numeric_col]
+        .agg(agg_fn)
+        .nlargest(top_n_x)
+        .index.tolist()
+    )
+    data = df[df[x_col].isin(top_x)].copy()
+
+    # Pivot: rows = x_col, columns = group_col, values = aggregated numeric
+    pivot = (
+        data.groupby([x_col, group_col])[numeric_col]
+        .agg(agg_fn)
+        .unstack(fill_value=0)
+    )
+    # Sort by total descending
+    pivot = pivot.loc[pivot.sum(axis=1).sort_values(ascending=False).index]
+
+    if pivot.empty:
+        return None
+
+    n_groups   = len(pivot.index)
+    n_bars     = len(pivot.columns)
+    bar_width  = 0.8 / n_bars
+    x          = np.arange(n_groups)
+
+    fig_w = max(10, n_groups * 0.55)
+    fig, ax = plt.subplots(figsize=(fig_w, 5.0))
+
+    for i, col_val in enumerate(pivot.columns):
+        offset = (i - n_bars / 2 + 0.5) * bar_width
+        bars = ax.bar(
+            x + offset,
+            pivot[col_val].values,
+            width=bar_width * 0.92,
+            label=str(col_val),
+            color=_COLORS[i % len(_COLORS)],
+            edgecolor="white",
+            linewidth=0.4,
+        )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(
+        [str(v) for v in pivot.index],
+        rotation=45, ha="right", fontsize=7,
+    )
+    ax.set_ylabel(f"{agg.capitalize()} of {numeric_col}", fontsize=8)
+    ax.set_xlabel(x_col, fontsize=8)
+    ax.set_title(
+        f"{agg.capitalize()} of {numeric_col} by Top {top_n_x} {x_col} and {group_col}",
+        fontsize=9, fontweight="bold", pad=6,
+    )
+    ax.tick_params(axis="y", labelsize=7)
+    ax.legend(title=group_col, fontsize=7, title_fontsize=8,
+              loc="upper right", framealpha=0.8)
+    ax.yaxis.set_major_formatter(
+        mticker.FuncFormatter(lambda v, _: f"{int(v):,}")
+    )
+    fig.tight_layout(pad=0.8)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
 
 def make_auto_multivar_charts(
     df: pd.DataFrame,
@@ -590,3 +799,318 @@ def make_auto_multivar_charts(
             charts["grouped_bar"] = gb_buf
 
     return charts
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ADVANCED ANALYSIS FUNCTIONS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def make_anomaly_detection(
+    df: pd.DataFrame,
+    numeric_cols: list[str],
+    contamination: float = 0.05,
+) -> tuple[pd.DataFrame, io.BytesIO | None]:
+    """
+    Isolation Forest anomaly detection on numeric columns.
+    Returns (scored_df, chart_buf).
+    scored_df has columns: original data + 'anomaly_score' + 'is_anomaly'.
+    """
+    from sklearn.ensemble import IsolationForest
+    from sklearn.preprocessing import StandardScaler
+
+    if len(numeric_cols) < 1 or len(df) < 20:
+        return pd.DataFrame(), None
+
+    cols = [c for c in numeric_cols if c in df.columns]
+    data = df[cols].dropna()
+    if data.empty or len(data) < 20:
+        return pd.DataFrame(), None
+
+    scaler = StandardScaler()
+    X = scaler.fit_transform(data)
+
+    iso = IsolationForest(
+        contamination=contamination,
+        random_state=42,
+        n_estimators=100,
+    )
+    preds   = iso.fit_predict(X)
+    scores  = iso.score_samples(X)  # more negative = more anomalous
+
+    result_df = data.copy()
+    result_df["anomaly_score"] = scores
+    result_df["is_anomaly"]    = preds == -1
+
+    n_anomalies = int(result_df["is_anomaly"].sum())
+
+    # ── Chart: anomaly score distribution ────────────────────────────────────
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0))
+
+    # Left: score histogram
+    ax = axes[0]
+    normal  = result_df.loc[~result_df["is_anomaly"], "anomaly_score"]
+    anomaly = result_df.loc[ result_df["is_anomaly"], "anomaly_score"]
+    ax.hist(normal,  bins=30, color=_BLUE,   alpha=0.7, label="Normal",  density=True)
+    ax.hist(anomaly, bins=15, color=_ACCENT, alpha=0.8, label="Anomaly", density=True)
+    ax.set_title("Anomaly Score Distribution", fontsize=9, fontweight="bold")
+    ax.set_xlabel("Isolation Forest Score", fontsize=7)
+    ax.legend(fontsize=7)
+    ax.tick_params(labelsize=7)
+
+    # Right: scatter of top 2 numeric cols coloured by anomaly flag
+    ax2 = axes[1]
+    if len(cols) >= 2:
+        ax2.scatter(result_df.loc[~result_df["is_anomaly"], cols[0]],
+                    result_df.loc[~result_df["is_anomaly"], cols[1]],
+                    color=_BLUE, alpha=0.35, s=12, label="Normal", zorder=2)
+        ax2.scatter(result_df.loc[ result_df["is_anomaly"], cols[0]],
+                    result_df.loc[ result_df["is_anomaly"], cols[1]],
+                    color=_ACCENT, alpha=0.85, s=22, marker="x",
+                    linewidths=1.2, label=f"Anomaly (n={n_anomalies})", zorder=3)
+        ax2.set_xlabel(cols[0], fontsize=7)
+        ax2.set_ylabel(cols[1], fontsize=7)
+        ax2.set_title(f"{cols[0]}  vs  {cols[1]}", fontsize=9, fontweight="bold")
+        ax2.legend(fontsize=7)
+        ax2.tick_params(labelsize=7)
+    else:
+        ax2.axis("off")
+
+    fig.suptitle(f"Anomaly Detection  ({n_anomalies} flagged of {len(result_df)})",
+                 fontsize=10, fontweight="bold")
+    fig.tight_layout(pad=0.8)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return result_df, buf
+
+
+def make_trend_decomposition(
+    df: pd.DataFrame,
+    datetime_col: str,
+    value_col: str,
+    period: int | None = None,
+) -> tuple[object | None, io.BytesIO | None]:
+    """
+    STL decomposition of a time series into trend + seasonal + residual.
+    Returns (decomposition_result, chart_buf).
+    period is auto-detected if None (monthly=12, weekly=52, daily=365).
+    """
+    from statsmodels.tsa.seasonal import STL
+
+    data = df[[datetime_col, value_col]].copy()
+    data[datetime_col] = pd.to_datetime(data[datetime_col], errors="coerce")
+    data = data.dropna().sort_values(datetime_col).set_index(datetime_col)
+    data = data[value_col].astype(float)
+
+    if len(data) < 14:
+        return None, None
+
+    # Auto-detect period from datetime index
+    if period is None:
+        if hasattr(data.index, "freq") and data.index.freq:
+            freq = data.index.freq.name
+            if "M" in freq:   period = 12
+            elif "W" in freq: period = 52
+            elif "D" in freq: period = 7
+            else:             period = 12
+        else:
+            inferred = pd.infer_freq(data.index)
+            if inferred and "M" in inferred:   period = 12
+            elif inferred and "W" in inferred: period = 52
+            elif inferred and "D" in inferred: period = 7
+            else:                              period = min(12, len(data) // 2)
+
+    period = max(2, min(period, len(data) // 2))
+
+    try:
+        stl  = STL(data, period=period, robust=True)
+        res  = stl.fit()
+    except Exception:
+        return None, None
+
+    fig, axes = plt.subplots(4, 1, figsize=(6.5, 6.0), sharex=True)
+    components = [
+        (data,             "Observed",   _BLUE),
+        (res.trend,        "Trend",      "#2a9d8f"),
+        (res.seasonal,     "Seasonal",   "#e9c46a"),
+        (res.resid,        "Residual",   _ACCENT),
+    ]
+    for ax, (series, label, color) in zip(axes, components):
+        ax.plot(series.index, series.values, color=color, linewidth=1.3)
+        ax.set_ylabel(label, fontsize=7)
+        ax.tick_params(labelsize=6)
+        ax.grid(True, alpha=0.25)
+        if label == "Residual":
+            ax.axhline(0, color="black", linewidth=0.6, linestyle="--")
+
+    axes[0].set_title(f"STL Decomposition — {value_col}", fontsize=9,
+                      fontweight="bold", pad=4)
+    fig.autofmt_xdate(rotation=30)
+    fig.tight_layout(pad=0.6)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return res, buf
+
+
+def make_cluster_analysis(
+    df: pd.DataFrame,
+    numeric_cols: list[str],
+    n_clusters: int | None = None,
+    max_k: int = 6,
+) -> tuple[pd.DataFrame, pd.DataFrame, io.BytesIO | None]:
+    """
+    K-Means clustering on numeric columns.
+    Auto-selects K via elbow method if n_clusters is None.
+    Returns (df_with_cluster, cluster_profile_df, chart_buf).
+    """
+    from sklearn.cluster import KMeans
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.decomposition import PCA
+
+    cols = [c for c in numeric_cols if c in df.columns]
+    data = df[cols].dropna()
+    if len(data) < 10 or len(cols) < 2:
+        return pd.DataFrame(), pd.DataFrame(), None
+
+    scaler = StandardScaler()
+    X = scaler.fit_transform(data)
+
+    # Auto-select K via elbow (inertia drop)
+    if n_clusters is None:
+        k_range = range(2, min(max_k + 1, len(data) // 5 + 2))
+        inertias = []
+        for k in k_range:
+            km = KMeans(n_clusters=k, random_state=42, n_init=10)
+            km.fit(X)
+            inertias.append(km.inertia_)
+        # Pick elbow: largest second-derivative
+        if len(inertias) >= 3:
+            diffs2 = np.diff(np.diff(inertias))
+            n_clusters = list(k_range)[int(np.argmax(diffs2)) + 1]
+        else:
+            n_clusters = 2
+
+    km_final = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+    labels   = km_final.fit_predict(X)
+
+    df_result = data.copy()
+    df_result["cluster"] = labels
+
+    # Cluster profile: mean of each numeric col per cluster + size
+    profile = df_result.groupby("cluster")[cols].mean().round(3)
+    profile.insert(0, "size", df_result.groupby("cluster").size())
+    profile.index = [f"Cluster {i}" for i in profile.index]
+
+    # ── Chart: PCA 2D scatter coloured by cluster ─────────────────────────────
+    pca   = PCA(n_components=2, random_state=42)
+    X_2d  = pca.fit_transform(X)
+    var_explained = pca.explained_variance_ratio_
+
+    fig, axes = plt.subplots(1, 2, figsize=(7.5, 3.2))
+
+    # Left: PCA scatter
+    ax = axes[0]
+    for i in range(n_clusters):
+        mask = labels == i
+        ax.scatter(X_2d[mask, 0], X_2d[mask, 1],
+                   color=_COLORS[i % len(_COLORS)], alpha=0.55,
+                   s=15, label=f"Cluster {i}  (n={mask.sum()})")
+    ax.set_xlabel(f"PC1 ({var_explained[0]*100:.1f}%)", fontsize=7)
+    ax.set_ylabel(f"PC2 ({var_explained[1]*100:.1f}%)", fontsize=7)
+    ax.set_title(f"K-Means Clusters  (k={n_clusters})", fontsize=9, fontweight="bold")
+    ax.legend(fontsize=6.5, framealpha=0.7)
+    ax.tick_params(labelsize=6)
+
+    # Right: cluster size bar
+    ax2 = axes[1]
+    sizes  = [int((labels == i).sum()) for i in range(n_clusters)]
+    clabels = [f"Cluster {i}" for i in range(n_clusters)]
+    ax2.bar(clabels, sizes, color=_COLORS[:n_clusters], edgecolor="white")
+    for j, v in enumerate(sizes):
+        ax2.text(j, v + max(sizes)*0.01, str(v), ha="center",
+                 fontsize=7.5, fontweight="bold")
+    ax2.set_title("Cluster Sizes", fontsize=9, fontweight="bold")
+    ax2.tick_params(labelsize=7)
+    ax2.set_ylabel("Count", fontsize=7)
+
+    fig.suptitle("Cluster Analysis", fontsize=10, fontweight="bold")
+    fig.tight_layout(pad=0.8)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return df_result, profile, buf
+
+
+def make_feature_importance(
+    df: pd.DataFrame,
+    target_col: str,
+    feature_cols: list[str],
+    task: str = "auto",
+) -> tuple[pd.DataFrame, io.BytesIO | None]:
+    """
+    Random Forest feature importance for a chosen target column.
+    task = 'auto' detects regression vs classification from target dtype.
+    Returns (importance_df, chart_buf).
+    """
+    from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+    from sklearn.preprocessing import LabelEncoder
+
+    cols = [c for c in feature_cols if c in df.columns and c != target_col]
+    if not cols or target_col not in df.columns:
+        return pd.DataFrame(), None
+
+    data = df[cols + [target_col]].dropna()
+    if len(data) < 20:
+        return pd.DataFrame(), None
+
+    X = data[cols].copy()
+    y = data[target_col].copy()
+
+    # Encode any categorical features
+    for col in X.select_dtypes(include="object").columns:
+        le = LabelEncoder()
+        X[col] = le.fit_transform(X[col].astype(str))
+
+    # Detect task
+    if task == "auto":
+        task = "classification" if (
+            y.dtype == object or y.nunique() <= 15
+        ) else "regression"
+
+    if task == "classification":
+        le_y = LabelEncoder()
+        y    = le_y.fit_transform(y.astype(str))
+        rf   = RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=-1)
+    else:
+        rf = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
+
+    rf.fit(X, y)
+    importances = pd.DataFrame({
+        "feature":    cols,
+        "importance": rf.feature_importances_,
+    }).sort_values("importance", ascending=False)
+
+    # ── Chart ─────────────────────────────────────────────────────────────────
+    top = importances.head(15)
+    fig, ax = plt.subplots(figsize=(5.0, max(2.5, len(top) * 0.32)))
+    colors_bar = [_BLUE if i < 3 else "#7a90c0" for i in range(len(top))]
+    bars = ax.barh(top["feature"][::-1], top["importance"][::-1],
+                   color=colors_bar[::-1], height=0.6, edgecolor="white")
+    for bar in bars:
+        w = bar.get_width()
+        ax.text(w + 0.002, bar.get_y() + bar.get_height() / 2,
+                f"{w:.3f}", va="center", fontsize=6.5)
+    ax.set_xlabel("Importance (Gini / MSE reduction)", fontsize=7)
+    ax.set_title(f"Feature Importance  →  {target_col}  [{task}]",
+                 fontsize=9, fontweight="bold", pad=5)
+    ax.tick_params(labelsize=7)
+    fig.tight_layout(pad=0.8)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return importances, buf

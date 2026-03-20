@@ -108,7 +108,9 @@ def _old_correlation_bar(pairs: list[dict]) -> io.BytesIO | None:
 # ── Main entry point ──────────────────────────────────────────────────────────
 
 def generate_pdf(result: AnalysisResult, df: pd.DataFrame,
-                 viz_charts: dict | None = None) -> bytes:
+                 viz_charts: dict | None = None,
+                 key_findings: str = "",
+                 advanced_charts: dict | None = None) -> bytes:
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
         buf, pagesize=letter,
@@ -141,6 +143,31 @@ def generate_pdf(result: AnalysisResult, df: pd.DataFrame,
         if para:
             story.append(Paragraph(para, styles["body"]))
     story.append(PageBreak())
+
+    # ── Key Findings ─────────────────────────────────────────────────────────
+    if key_findings:
+        story.append(Paragraph("Top 3 Key Findings", styles["h1"]))
+        story.append(HRFlowable(width=W, thickness=2, color=ACCENT, spaceAfter=6))
+        # Parse findings into blocks
+        blocks = key_findings.strip().split("FINDING")
+        for block in blocks:
+            block = block.strip()
+            if not block:
+                continue
+            lines = block.split("\n")
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                if line[0].isdigit() and ":" in line:
+                    # Finding title
+                    story.append(Spacer(1, 0.1 * inch))
+                    story.append(Paragraph(
+                        f"<b>Finding {line}</b>", styles["h2"]
+                    ))
+                else:
+                    story.append(Paragraph(line, styles["body"]))
+        story.append(PageBreak())
 
     # ── Numeric Statistics ────────────────────────────────────────────────────
     numeric_stats = [c for c in result.column_stats if c.dtype == "numeric"]
@@ -370,6 +397,82 @@ def generate_pdf(result: AnalysisResult, df: pd.DataFrame,
                 ))
                 story.append(Spacer(1, 0.1 * inch))
                 story.append(Image(gb_buf, width=5.5 * inch, height=3.0 * inch))
+
+        # ── Advanced Analysis Charts ─────────────────────────────────────────
+        if advanced_charts:
+
+            # Anomaly detection
+            anom_buf = advanced_charts.get("anomaly")
+            if anom_buf:
+                story.append(PageBreak())
+                story.append(Paragraph("Anomaly Detection", styles["h1"]))
+                story.append(HRFlowable(width=W, thickness=0.6, color=LIGHT_BLUE, spaceAfter=4))
+                story.append(Paragraph(
+                    "Isolation Forest algorithm flagged rows that behave unusually "
+                    "across all numeric columns. Left: score distribution (orange = anomalies). "
+                    "Right: scatter of top two columns with anomalies marked as crosses.",
+                    styles["body"],
+                ))
+                story.append(Spacer(1, 0.1 * inch))
+                story.append(Image(anom_buf, width=6.4 * inch, height=3.0 * inch))
+
+            # Cluster analysis
+            cl_buf = advanced_charts.get("clusters")
+            cl_profile = advanced_charts.get("cluster_profile")
+            if cl_buf:
+                story.append(PageBreak())
+                story.append(Paragraph("Cluster Analysis", styles["h1"]))
+                story.append(HRFlowable(width=W, thickness=0.6, color=LIGHT_BLUE, spaceAfter=4))
+                story.append(Paragraph(
+                    "K-Means clustering groups similar rows together. "
+                    "Left: PCA projection coloured by cluster. "
+                    "Right: cluster sizes.",
+                    styles["body"],
+                ))
+                story.append(Spacer(1, 0.1 * inch))
+                story.append(Image(cl_buf, width=6.4 * inch, height=3.2 * inch))
+                if cl_profile is not None and not cl_profile.empty:
+                    story.append(Spacer(1, 0.15 * inch))
+                    story.append(Paragraph("Cluster Profiles (mean values)", styles["h2"]))
+                    cols_p  = ["Cluster"] + list(cl_profile.columns)
+                    cw_p    = [1.2 * inch] + [
+                        max(0.5 * inch, (W - 1.2 * inch) / len(cl_profile.columns))
+                    ] * len(cl_profile.columns)
+                    rows_p  = [cols_p] + [
+                        [idx] + [str(v) for v in row]
+                        for idx, row in zip(cl_profile.index, cl_profile.values.tolist())
+                    ]
+                    story.append(_stat_table(rows_p, cw_p))
+
+            # Feature importance
+            fi_buf = advanced_charts.get("feature_importance")
+            if fi_buf:
+                story.append(PageBreak())
+                story.append(Paragraph("Feature Importance", styles["h1"]))
+                story.append(HRFlowable(width=W, thickness=0.6, color=LIGHT_BLUE, spaceAfter=4))
+                story.append(Paragraph(
+                    "Random Forest importance scores show which columns most strongly "
+                    "predict the target variable. Top 3 are highlighted in dark blue.",
+                    styles["body"],
+                ))
+                story.append(Spacer(1, 0.1 * inch))
+                story.append(Image(fi_buf, width=5.5 * inch, height=3.2 * inch))
+
+            # Trend decomposition
+            stl_buf = advanced_charts.get("decomposition")
+            if stl_buf:
+                story.append(PageBreak())
+                story.append(Paragraph("Time Series Decomposition", styles["h1"]))
+                story.append(HRFlowable(width=W, thickness=0.6, color=LIGHT_BLUE, spaceAfter=4))
+                story.append(Paragraph(
+                    "STL decomposition separates the time series into observed, "
+                    "trend, seasonal, and residual components. "
+                    "The trend shows the underlying direction; seasonality shows "
+                    "recurring patterns; residuals show unexplained variation.",
+                    styles["body"],
+                ))
+                story.append(Spacer(1, 0.1 * inch))
+                story.append(Image(stl_buf, width=6.4 * inch, height=6.0 * inch))
 
     # ── Footer ────────────────────────────────────────────────────────────────
     story.append(Spacer(1, 0.4 * inch))
